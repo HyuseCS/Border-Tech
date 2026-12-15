@@ -1,4 +1,45 @@
-import { LineEdit, VerticalBox, HorizontalBox, CheckBox } from "std-widgets.slint";
+import { VerticalBox, HorizontalBox } from "std-widgets.slint";
+
+// Custom Dark Input matching DESIGN.md ("The Neon Audio Deck")
+component NeonInput inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder_text: "";
+    in property <bool> enabled: true;
+    callback edited(string);
+
+    height: 36px;
+    background: enabled ? #1B1B24 : #121218;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: !enabled ? #22222C : (input.has-focus ? #00FFCC : #2E2E3D);
+
+    animate border-color, background { duration: 150ms; easing: ease-out; }
+
+    if text == "" : Text {
+        x: 12px;
+        width: parent.width - 24px;
+        height: parent.height;
+        text: placeholder_text;
+        color: #6E6E82;
+        font-size: 13px;
+        vertical-alignment: center;
+    }
+
+    input := TextInput {
+        x: 12px;
+        width: parent.width - 24px;
+        height: parent.height;
+        text <=> root.text;
+        enabled: root.enabled;
+        color: root.enabled ? #FFFFFF : #6E6E82;
+        selection-background-color: #00FFCC44;
+        selection-foreground-color: #FFFFFF;
+        font-size: 13px;
+        vertical-alignment: center;
+        single-line: true;
+        edited => { root.edited(self.text); }
+    }
+}
 
 // Custom Container Panel
 component Panel inherits Rectangle {
@@ -7,7 +48,7 @@ component Panel inherits Rectangle {
     border-radius: 14px;
     border-width: 1px;
     border-color: #23232E;
-    
+
     VerticalBox {
         padding: 16px;
         spacing: 12px;
@@ -28,15 +69,15 @@ component ModeButton inherits Rectangle {
     in property <bool> active;
     in property <bool> enabled: true;
     callback clicked;
-    
-    background: active ? #00FFCC14 : (touch.has-hover ? #22222E : #1B1B24);
+
+    background: active ? #00FFCC14 : (touch.has-hover && enabled ? #22222E : #1B1B24);
     border-radius: 8px;
     border-width: 1px;
-    border-color: active ? #00FFCC : (touch.has-hover ? #3D3D4F : #2A2A35);
+    border-color: active ? #00FFCC : (touch.has-hover && enabled ? #3D3D4F : #2A2A35);
     height: 38px;
-    
+
     animate background, border-color { duration: 150ms; easing: ease-out; }
-    
+
     Text {
         text: text;
         color: active ? #00FFCC : (enabled ? #B3B3C2 : #555566);
@@ -45,9 +86,10 @@ component ModeButton inherits Rectangle {
         horizontal-alignment: center;
         vertical-alignment: center;
     }
-    
+
     touch := TouchArea {
         enabled: enabled;
+        mouse-cursor: enabled ? pointer : default;
         clicked => { clicked(); }
     }
 }
@@ -58,7 +100,8 @@ component VolumeMeter inherits Rectangle {
     background: #1F1F28;
     border-radius: 6px;
     height: 12px;
-    
+    clip: true;
+
     // Gradient fill bar
     Rectangle {
         x: 0;
@@ -67,7 +110,7 @@ component VolumeMeter inherits Rectangle {
         height: parent.height;
         background: @linear-gradient(90deg, #00FFCC 0%, #00FF88 50%, #FFCC00 80%, #FF3366 100%);
         border-radius: 6px;
-        
+
         animate width { duration: 60ms; easing: ease-out; }
     }
 }
@@ -77,28 +120,27 @@ component StatusCard inherits Rectangle {
     in property <bool> is_connected;
     in property <string> text;
     in property <float> volume;
-    
+
     background: #14141B;
     border-radius: 14px;
     border-width: 1px;
     border-color: is_connected ? #00FFCC4C : #FF33664C;
-    
+
     animate border-color { duration: 250ms; }
-    
+
     VerticalBox {
         padding: 16px;
         spacing: 12px;
-        
-        TextInput {
+
+        Text {
             text: text;
-            read-only: true;
             color: is_connected ? #00FFCC : #FF3366;
             font-size: 14px;
             font-weight: 900;
             horizontal-alignment: center;
             wrap: word-wrap;
         }
-        
+
         VolumeMeter {
             value: volume;
         }
@@ -108,17 +150,19 @@ component StatusCard inherits Rectangle {
 // Custom Main Action Button
 component ActionButton inherits Rectangle {
     in property <string> text;
-    in property <bool> active; // true if running/listening
+    in property <bool> active; // true if connected
     callback clicked;
-    
-    background: active ? #FF33661E : #00FFCC1E;
+
+    background: active
+        ? (touch.has-hover ? #FF336630 : #FF33661E)
+        : (touch.has-hover ? #00FFCC30 : #00FFCC1E);
     border-radius: 12px;
     border-width: 2px;
     border-color: active ? #FF3366 : #00FFCC;
     height: 50px;
-    
+
     animate background, border-color { duration: 200ms; easing: ease-out; }
-    
+
     Text {
         text: text;
         color: active ? #FF4D7D : #00FFCC;
@@ -128,8 +172,9 @@ component ActionButton inherits Rectangle {
         horizontal-alignment: center;
         vertical-alignment: center;
     }
-    
+
     touch := TouchArea {
+        mouse-cursor: pointer;
         clicked => { clicked(); }
     }
 }
@@ -138,193 +183,177 @@ export component MainWindow inherits Window {
     title: "Lampyris";
     icon: @image-url("Lampyris.svg");
     min-width: 440px;
-    min-height: 500px;
+    min-height: 570px;
     background: #0A0A0E;
 
-    in-out property <string> local_ip: "Determining IP...";
     in-out property <string> port: "47999";
     in-out property <string> android_ip: "";
     in-out property <bool> is_connected: false;
     in-out property <float> volume_level: 0.0;
     in-out property <string> status_text: "Disconnected";
     in-out property <bool> is_usb: true;
-    in-out property <string> auth_pin: "";
+    in property <string> audio_backend_label: "PipeWire Native";
 
+    callback connect_clicked();
+    callback disconnect_clicked();
 
-    callback connect_clicked(); 
-    callback disconnect_clicked(); 
+    Flickable {
+        width: 100%;
+        height: 100%;
+        viewport-width: self.width;
+        viewport-height: content.preferred-height;
 
-    VerticalBox {
-        padding: 24px;
-        spacing: 18px;
+        content := VerticalBox {
+            width: parent.width;
+            padding: 20px;
+            spacing: 14px;
 
-        // Header Title Area
-        VerticalBox {
-            padding: 0;
-            spacing: 8px;
-            Image {
-                source: @image-url("Lampyris.svg");
-                height: 48px;
-                horizontal-alignment: center;
-            }
-            Text {
-                text: "LAMPYRIS";
-                font-size: 28px;
-                font-weight: 900;
-                color: #FFFFFF;
-                horizontal-alignment: center;
-                letter-spacing: 2px;
-            }
-        }
-
-        // Mode Configuration Panel
-        Panel {
-            title: "CONNECTION SETTINGS";
-            
-            // Selector buttons
-            HorizontalBox {
+            // Header Title Area
+            VerticalBox {
                 padding: 0;
-                spacing: 8px;
-                
-                ModeButton {
-                    text: "USB (ADB)";
-                    active: is_usb;
-                    enabled: !is_connected;
-                    clicked => { is_usb = true; }
-                    horizontal-stretch: 1;
+                spacing: 6px;
+                Image {
+                    source: @image-url("Lampyris.svg");
+                    height: 44px;
+                    horizontal-alignment: center;
                 }
-                ModeButton {
-                    text: "Wi-Fi";
-                    active: !is_usb;
-                    enabled: !is_connected;
-                    clicked => { is_usb = false; }
-                    horizontal-stretch: 1;
+                Text {
+                    text: "LAMPYRIS";
+                    font-family: "monospace";
+                    font-size: 26px;
+                    font-weight: 900;
+                    color: #FFFFFF;
+                    horizontal-alignment: center;
+                    letter-spacing: 2px;
+                }
+                Text {
+                    text: "HI-FI WIRELESS AUDIO LINK";
+                    font-size: 10px;
+                    font-weight: 700;
+                    color: #8E8E9F;
+                    horizontal-alignment: center;
+                    letter-spacing: 1.5px;
                 }
             }
 
-            // Explanatory Instructions
-            Rectangle {
-                background: #1B1B24;
-                border-radius: 8px;
-                
-                VerticalBox {
-                    spacing: 4px;
-                    padding: 10px;
-                    
-                    if is_usb : Text {
-                        text: "USB Mode Instructions:\n1. Enable USB Debugging on your Android phone.\n2. Connect phone to PC and click 'Start Listening' below.\n3. USB port forwarding configures automatically.";
-                        font-size: 11px;
-                        color: #A3A3B5;
-                        wrap: word-wrap;
+            // Mode Configuration Panel
+            Panel {
+                title: "CONNECTION SETTINGS";
+
+                // Selector buttons
+                HorizontalBox {
+                    padding: 0;
+                    spacing: 8px;
+
+                    ModeButton {
+                        text: "USB (ADB)";
+                        active: is_usb;
+                        enabled: !is_connected;
+                        clicked => { is_usb = true; }
+                        horizontal-stretch: 1;
                     }
-                    if !is_usb : VerticalBox {
-                        padding: 0;
-                        spacing: 8px;
-                        Text {
-                            text: "Wi-Fi Mode Instructions:";
+                    ModeButton {
+                        text: "Wi-Fi";
+                        active: !is_usb;
+                        enabled: !is_connected;
+                        clicked => { is_usb = false; }
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                // Explanatory Instructions
+                Rectangle {
+                    background: #1B1B24;
+                    border-radius: 8px;
+
+                    VerticalBox {
+                        spacing: 4px;
+                        padding: 10px;
+
+                        if is_usb : Text {
+                            text: "USB Mode Instructions:\n1. Enable USB Debugging and start Sonus on your Android phone.\n2. Connect phone via USB and click 'Connect' below.\n3. ADB port forwarding configures automatically.";
                             font-size: 11px;
-                            font-weight: 700;
                             color: #A3A3B5;
-                        }
-                        Text {
-                            text: "1. Make sure phone and PC are on the same Wi-Fi network.\n2. Start server on the Android app.\n3. Enter Android device's IP below:";
-                            font-size: 10px;
-                            color: #6C6C7E;
                             wrap: word-wrap;
                         }
-                        HorizontalBox {
-                            padding: 0;
-                            spacing: 12px;
-                            Text { 
-                                text: "Android IP:"; 
-                                vertical-alignment: center; 
-                                color: #A3A3B5; 
-                                font-size: 12px;
-                                font-weight: 700;
-                                width: 80px; 
-                            }
-                            LineEdit {
-                                text: android_ip;
-                                enabled: !is_connected;
-                                edited(t) => { android_ip = t; }
-                                horizontal-stretch: 1;
-                                placeholder-text: "e.g., 192.168.1.100";
-                            }
+                        if !is_usb : Text {
+                            text: "Wi-Fi Mode Instructions:\n1. Ensure phone and PC are on the same Wi-Fi network.\n2. Start the Sonus server on your Android phone.\n3. Enter the phone's IP and port below — tap Allow on your phone the first time.";
+                            font-size: 11px;
+                            color: #A3A3B5;
+                            wrap: word-wrap;
                         }
+                    }
+                }
+
+                // Android IP (Wi-Fi mode only) — aligned with Port and Auth PIN
+                if !is_usb : HorizontalBox {
+                    padding: 0;
+                    spacing: 12px;
+                    Text {
+                        text: "Android IP:";
+                        vertical-alignment: center;
+                        color: #A3A3B5;
+                        font-size: 12px;
+                        font-weight: 700;
+                        width: 82px;
+                    }
+                    NeonInput {
+                        text <=> android_ip;
+                        enabled: !is_connected;
+                        horizontal-stretch: 1;
+                        placeholder_text: "e.g., 192.168.1.100";
+                    }
+                }
+
+                // Port configuration input
+                HorizontalBox {
+                    padding: 0;
+                    spacing: 12px;
+                    Text {
+                        text: "Port:";
+                        vertical-alignment: center;
+                        color: #A3A3B5;
+                        font-size: 12px;
+                        font-weight: 700;
+                        width: 82px;
+                    }
+                    NeonInput {
+                        text <=> port;
+                        enabled: !is_connected;
+                        horizontal-stretch: 1;
+                        placeholder_text: "47999";
                     }
                 }
             }
 
-
-
-            // Port configuration line edit
-            HorizontalBox {
-                padding: 0;
-                spacing: 12px;
-                Text { 
-                    text: is_usb ? "Listen Port:" : "Server Port:"; 
-                    vertical-alignment: center; 
-                    color: #A3A3B5; 
-                    font-size: 12px;
-                    font-weight: 700;
-                    width: 80px; 
-                }
-                LineEdit {
-                    text: port;
-                    enabled: !is_connected;
-                    edited(t) => { port = t; }
-                    horizontal-stretch: 1;
-                }
+            // Live Audio Status Dashboard
+            StatusCard {
+                is_connected: is_connected;
+                text: status_text;
+                volume: volume_level;
             }
 
-            // Auth PIN configuration line edit
-            HorizontalBox {
-                padding: 0;
-                spacing: 12px;
-                Text { 
-                    text: "Auth PIN:"; 
-                    vertical-alignment: center; 
-                    color: #A3A3B5; 
-                    font-size: 12px;
-                    font-weight: 700;
-                    width: 80px; 
-                }
-                LineEdit {
-                    text: auth_pin;
-                    enabled: !is_connected;
-                    edited(t) => { auth_pin = t; }
-                    horizontal-stretch: 1;
-                    placeholder-text: "6-digit PIN from app";
-                }
+            // Primary Action Control
+            if !is_connected : ActionButton {
+                text: "CONNECT";
+                active: false;
+                clicked => { connect_clicked(); }
             }
-        }
 
-        // Live Audio Status Dashboard
-        StatusCard {
-            is_connected: is_connected;
-            text: status_text;
-            volume: volume_level;
-        }
+            if is_connected : ActionButton {
+                text: "DISCONNECT";
+                active: true;
+                clicked => { disconnect_clicked(); }
+            }
 
-        // Giant Action Controls
-        if !is_connected : ActionButton {
-            text: "START LISTENING";
-            active: false;
-            clicked => { connect_clicked(); }
-        }
-
-        if is_connected : ActionButton {
-            text: "STOP LISTENING";
-            active: true;
-            clicked => { disconnect_clicked(); }
-        }
-
-        // Technical Footer
-        Text {
-            text: "Raw 48kHz Mono PCM • Low-Latency Jitter Buffer • PipeWire Native";
-            font-size: 10px;
-            color: #4C4C5E;
-            horizontal-alignment: center;
+            // Technical Footer
+            Text {
+                text: "Raw 48kHz Mono PCM • Low-Latency Jitter Buffer • " + audio_backend_label;
+                font-size: 10px;
+                color: #7A7A8F;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
         }
     }
 }

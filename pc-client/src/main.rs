@@ -1,5 +1,6 @@
 mod app_state;
 mod audio;
+mod identity;
 mod protocol;
 
 use crate::app_state::AppState;
@@ -13,17 +14,13 @@ slint::include_modules!();
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
-    /// Port number to listen on (default 47999)
+    /// Port number to connect on (default 47999)
     #[arg(short, long, default_value_t = 47999)]
     port: u16,
 
     /// Enable debug logging
     #[arg(short, long)]
     debug: bool,
-}
-
-pub fn get_local_ip() -> Option<String> {
-    local_ip_address::local_ip().ok().map(|ip| ip.to_string())
 }
 
 #[tokio::main]
@@ -57,10 +54,12 @@ async fn main() -> anyhow::Result<()> {
     let ui = MainWindow::new()?;
     let ui_weak = ui.as_weak();
 
-    // Set local IP and port in the UI
-    let local_ip = get_local_ip().unwrap_or_else(|| "127.0.0.1 (Offline)".to_string());
-    ui.set_local_ip(local_ip.into());
+    // Set default port and platform audio footer in the UI
     ui.set_port(args.port.to_string().into());
+    #[cfg(target_os = "linux")]
+    ui.set_audio_backend_label("PipeWire Native".into());
+    #[cfg(target_os = "windows")]
+    ui.set_audio_backend_label("Windows Virtual Mic".into());
 
     let app_state = Arc::new(AppState::new(ui_weak.clone()));
     let app_state_clone = app_state.clone();
@@ -70,9 +69,8 @@ async fn main() -> anyhow::Result<()> {
             let port_str = ui.get_port().to_string();
             let is_usb = ui.get_is_usb();
             let server_ip = ui.get_android_ip().to_string();
-            let auth_pin = ui.get_auth_pin().to_string();
             let port = port_str.parse::<u16>().unwrap_or(47999);
-            app_state_clone.connect(port, is_usb, server_ip, auth_pin);
+            app_state_clone.connect(port, is_usb, server_ip);
         }
     });
 
