@@ -14,19 +14,19 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -79,7 +79,9 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun MainScreen(activity: ComponentActivity) {
-    val sharedPref = activity.getSharedPreferences("sonus_pref", Context.MODE_PRIVATE)
+    val sharedPref = remember(activity) {
+        activity.getSharedPreferences("sonus_pref", Context.MODE_PRIVATE)
+    }
 
     var portString by remember { mutableStateOf(sharedPref.getString("port", "47999") ?: "47999") }
     var isUsb by remember { mutableStateOf(sharedPref.getBoolean("is_usb", true)) }
@@ -88,6 +90,8 @@ fun MainScreen(activity: ComponentActivity) {
     val connectionState by AudioCaptureService.state
     val isRunning by AudioCaptureService.isServiceRunning
     val errorMessage by AudioCaptureService.errorMessage
+    val pendingApproval by AudioCaptureService.pendingApproval
+    val trustedPcCount by AudioCaptureService.trustedPcCount
 
     var hasMicPermission by remember {
         mutableStateOf(
@@ -97,16 +101,27 @@ fun MainScreen(activity: ComponentActivity) {
 
     val launcher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { perms ->
-        hasMicPermission = perms[Manifest.permission.RECORD_AUDIO] == true
+    ) { _ ->
+        hasMicPermission = ContextCompat.checkSelfPermission(
+            activity,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
     }
 
     LaunchedEffect(Unit) {
-        val permissions = mutableListOf(Manifest.permission.RECORD_AUDIO)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+        AudioCaptureService.refreshTrustedCount(activity)
+        val missingPermissions = mutableListOf<String>()
+        if (ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            missingPermissions.add(Manifest.permission.RECORD_AUDIO)
         }
-        launcher.launch(permissions.toTypedArray())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            missingPermissions.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (missingPermissions.isNotEmpty()) {
+            launcher.launch(missingPermissions.toTypedArray())
+        }
     }
 
     // FIX: Re-fetch IP when state changes or mode changes
@@ -114,7 +129,7 @@ fun MainScreen(activity: ComponentActivity) {
         if (isUsb) {
             localIp = "Localhost (USB)"
         } else {
-            val ip = getLocalIpAddress(activity)
+            val ip = getLocalIpAddress()
             localIp = if (ip == "0.0.0.0" || ip == "No Wi-Fi") "No Wi-Fi" else ip
         }
     }
@@ -138,13 +153,17 @@ fun MainScreen(activity: ComponentActivity) {
         // Ambient background blobs for depth
         AmbientBlobs(statusColor)
 
+        val scrollState = rememberScrollState()
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(24.dp)
                 .statusBarsPadding()
-                .navigationBarsPadding(),
-            horizontalAlignment = Alignment.CenterHorizontally
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(scrollState)
+                .padding(horizontal = 24.dp, vertical = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(24.dp)
         ) {
             // Header
             Row(
@@ -173,8 +192,6 @@ fun MainScreen(activity: ComponentActivity) {
                     modifier = Modifier.size(40.dp)
                 )
             }
-
-            Spacer(modifier = Modifier.height(48.dp))
 
             // Main Status Card (Glassmorphism)
             GlassCard(
@@ -207,28 +224,44 @@ fun MainScreen(activity: ComponentActivity) {
                         textAlign = TextAlign.Center
                     )
 
+                    if (connectionState == AudioCaptureService.ConnectionState.ERROR && errorMessage.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = errorMessage,
+                            color = SonusTheme.ErrorAccent,
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+
                     if (isRunning || (!isUsb && localIp != "No Wi-Fi")) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = if (isUsb) "Run: adb reverse tcp:$portString tcp:$portString" else "Connect PC to $localIp:$portString",
+                            text = if (isUsb) {
+                                "USB tunnel managed automatically by Lampyris (port $portString)"
+                            } else {
+                                "Connect PC to $localIp:$portString"
+                            },
                             color = SonusTheme.TextMuted,
                             fontSize = 11.sp,
                             textAlign = TextAlign.Center
                         )
-                        Spacer(modifier = Modifier.height(16.dp))
+                        Spacer(modifier = Modifier.height(10.dp))
                         Text(
-                            text = "AUTH PIN: ${AudioCaptureService.authPin.value}",
+                            text = if (isUsb) {
+                                "AUTO-TRUST VIA USB"
+                            } else {
+                                "FIRST WI-FI CONNECT PROMPTS ONCE"
+                            },
                             color = SonusTheme.PrimaryAccent,
-                            fontSize = 20.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            letterSpacing = 4.sp,
+                            letterSpacing = 1.5.sp,
                             textAlign = TextAlign.Center
                         )
                     }
                 }
             }
-
-            Spacer(modifier = Modifier.weight(1f))
 
             // Mode Selector (Cinema Style)
             Row(
@@ -254,10 +287,11 @@ fun MainScreen(activity: ComponentActivity) {
                 )
             }
 
-            Spacer(modifier = Modifier.height(32.dp))
-
             // Power Control
-            Box(contentAlignment = Alignment.Center) {
+            Box(
+                modifier = Modifier.padding(vertical = 8.dp),
+                contentAlignment = Alignment.Center
+            ) {
                 if (isRunning && connectionState != AudioCaptureService.ConnectionState.ERROR) {
                     PowerPulse(statusColor)
                 }
@@ -271,6 +305,12 @@ fun MainScreen(activity: ComponentActivity) {
                     label = "btn"
                 )
 
+                val stopTextColor = if (connectionState == AudioCaptureService.ConnectionState.ERROR) {
+                    Color.White
+                } else {
+                    SonusTheme.BackgroundDeep
+                }
+
                 Surface(
                     modifier = Modifier
                         .size(120.dp)
@@ -283,19 +323,26 @@ fun MainScreen(activity: ComponentActivity) {
                             if (isRunning) {
                                 AudioCaptureService.stopService(activity)
                             } else {
-                                val port = portString.toIntOrNull() ?: 47999
+                                val parsedPort = portString.toIntOrNull()
+                                val port = if (parsedPort != null && parsedPort in 1..65535) {
+                                    parsedPort
+                                } else {
+                                    portString = "47999"
+                                    Toast.makeText(activity, "Invalid port; reset to 47999", Toast.LENGTH_SHORT).show()
+                                    47999
+                                }
                                 AudioCaptureService.startService(activity, port, isUsb)
                             }
                         },
                     color = btnAnimateColor,
-                    border = BorderStroke(4.dp, if (isRunning) Color.White.copy(alpha = 0.2f) else SonusTheme.Border),
+                    border = BorderStroke(4.dp, if (isRunning) Color.White.copy(alpha = 0.25f) else SonusTheme.Border),
                     shape = CircleShape,
                     shadowElevation = 8.dp
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Text(
                             text = if (isRunning) "STOP" else "START",
-                            color = if (isRunning) Color.White else SonusTheme.PrimaryAccent,
+                            color = if (isRunning) stopTextColor else SonusTheme.PrimaryAccent,
                             fontSize = 20.sp,
                             fontWeight = FontWeight.Black,
                             letterSpacing = 2.sp
@@ -303,8 +350,6 @@ fun MainScreen(activity: ComponentActivity) {
                     }
                 }
             }
-
-            Spacer(modifier = Modifier.weight(1f))
 
             // Settings Bottom Area
             Column(modifier = Modifier.fillMaxWidth()) {
@@ -318,7 +363,9 @@ fun MainScreen(activity: ComponentActivity) {
                 )
                 OutlinedTextField(
                     value = portString,
-                    onValueChange = { if (it.length <= 5) portString = it },
+                    onValueChange = { input ->
+                        portString = input.filter { it.isDigit() }.take(5)
+                    },
                     placeholder = { Text("47999") },
                     singleLine = true,
                     enabled = !isRunning,
@@ -337,13 +384,84 @@ fun MainScreen(activity: ComponentActivity) {
                 )
             }
             
-            Spacer(modifier = Modifier.height(16.dp))
-            
+            if (trustedPcCount > 0 && !isRunning) {
+                TextButton(
+                    onClick = {
+                        AudioCaptureService.clearTrustedPcs(activity)
+                        Toast.makeText(activity, "Trusted PCs cleared", Toast.LENGTH_SHORT).show()
+                    }
+                ) {
+                    Text(
+                        text = "FORGET $trustedPcCount TRUSTED ${if (trustedPcCount == 1) "PC" else "PCS"}",
+                        color = SonusTheme.ErrorAccent,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp
+                    )
+                }
+            }
+
             Text(
-                text = "48kHz • 16-bit PCM • Mono • TLS 1.3",
+                text = "48kHz • 16-bit PCM • Mono • mTLS 1.3",
                 fontSize = 10.sp,
-                color = SonusTheme.TextMuted.copy(alpha = 0.6f),
+                color = SonusTheme.TextMuted.copy(alpha = 0.75f),
                 modifier = Modifier.padding(bottom = 8.dp)
+            )
+        }
+
+        // One-tap Wi-Fi approval dialog for first-time PC certificates
+        pendingApproval?.let { request ->
+            AlertDialog(
+                onDismissRequest = { request.deny() },
+                containerColor = SonusTheme.BackgroundElevated,
+                titleContentColor = Color.White,
+                textContentColor = Color.White,
+                shape = RoundedCornerShape(20.dp),
+                title = {
+                    Text(
+                        text = "Allow PC Connection?",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp
+                    )
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "A PC at ${request.peerIp} wants to use your microphone over Wi-Fi.",
+                            color = Color.White.copy(alpha = 0.9f),
+                            fontSize = 14.sp
+                        )
+                        Text(
+                            text = "PC ID: ${request.shortFingerprint}",
+                            color = SonusTheme.PrimaryAccent,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.5.sp,
+                            fontSize = 13.sp
+                        )
+                        Text(
+                            text = "Once allowed, this PC is remembered automatically.",
+                            color = SonusTheme.TextMuted,
+                            fontSize = 12.sp
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { request.approve() },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SonusTheme.PrimaryAccent,
+                            contentColor = SonusTheme.BackgroundDeep
+                        ),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("ALLOW & REMEMBER", fontWeight = FontWeight.Black)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { request.deny() }) {
+                        Text("DENY", color = SonusTheme.ErrorAccent, fontWeight = FontWeight.Bold)
+                    }
+                }
             )
         }
     }
@@ -433,6 +551,9 @@ fun PowerPulse(color: Color) {
 
 @Composable
 fun AmbientBlobs(statusColor: Color) {
+    // Modifier.blur requires Android 12+ (API 31); skip on older versions to avoid sharp unblurred circles.
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+
     val infiniteTransition = rememberInfiniteTransition(label = "blobs")
     val offX by infiniteTransition.animateFloat(
         initialValue = -50f,
@@ -461,7 +582,7 @@ fun AmbientBlobs(statusColor: Color) {
     }
 }
 
-fun getLocalIpAddress(context: Context): String {
+fun getLocalIpAddress(): String {
     try {
         val interfaces = java.net.NetworkInterface.getNetworkInterfaces()
         while (interfaces.hasMoreElements()) {

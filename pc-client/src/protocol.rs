@@ -48,12 +48,43 @@ where
                 }
             }
             if header[0] == b'M' {
-                // Check if next byte is 'C'
-                self.stream.read_exact(&mut header[1..2]).await?;
+                // Scan past consecutive 'M' bytes so ['M', 'M', 'C', ...] does not discard the second 'M'
+                loop {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        self.stream.read_exact(&mut header[1..2]),
+                    )
+                    .await
+                    {
+                        Ok(res) => {
+                            res?;
+                        }
+                        Err(_) => {
+                            error!("Timeout waiting for frame magic byte 'C'");
+                            return Err(anyhow::anyhow!("Timeout waiting for frame header"));
+                        }
+                    }
+                    if header[1] != b'M' {
+                        break;
+                    }
+                }
                 if header[1] == b'C' {
                     // Read the remaining 5 bytes of the header:
                     // Ver/Flags (1B), Seq No (2B BE), Payload Size (2B BE)
-                    self.stream.read_exact(&mut header[2..7]).await?;
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        self.stream.read_exact(&mut header[2..7]),
+                    )
+                    .await
+                    {
+                        Ok(res) => {
+                            res?;
+                        }
+                        Err(_) => {
+                            error!("Timeout waiting for remaining frame header bytes");
+                            return Err(anyhow::anyhow!("Timeout waiting for frame header"));
+                        }
+                    }
 
                     let ver_flags = header[2];
                     let version = ver_flags >> 4;
@@ -142,7 +173,7 @@ where
                     return Err(anyhow::anyhow!("Degraded payload length is not even"));
                 }
                 let mut upsampled = Vec::with_capacity(payload.len() * 2);
-                for chunk in payload.chunks_exact(2) {
+                for chunk in payload.as_chunks::<2>().0 {
                     // Duplicate 16-bit sample (2 bytes)
                     upsampled.extend_from_slice(chunk);
                     upsampled.extend_from_slice(chunk);
@@ -194,6 +225,21 @@ mod tests {
         let n = handler.read_audio_packet(&mut buf).await.unwrap();
         assert_eq!(n, 3);
         assert_eq!(&buf[..3], &[0xAA, 0xBB, 0xCC]);
+    }
+
+    #[tokio::test]
+    async fn test_protocol_resync_double_m() {
+        let data = [
+            b'M', // False start immediately followed by valid 'M''C' header
+            b'M', b'C', 0x10, 0x00, 0x01, 0x00, 0x02, 0x11, 0x22,
+        ];
+        let mock = Builder::new().read(&data).build();
+        let mut handler = ProtocolHandler::new(mock);
+        let mut buf = [0u8; 2];
+
+        let n = handler.read_audio_packet(&mut buf).await.unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(&buf, &[0x11, 0x22]);
     }
 
     #[tokio::test]
@@ -256,13 +302,30 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_header_read_timeout() {
-        // Stall longer than the 5s header timeout. `start_paused` auto-advances the virtual
-        // clock, so this costs no real wall-clock time.
         let mock = Builder::new()
             .wait(std::time::Duration::from_secs(10))
             .build();
         let mut handler = ProtocolHandler::new(mock);
         let mut buf = [0u8; 10];
+
+        let result = handler.read_audio_packet(&mut buf).await;
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Timeout waiting for frame header")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_mid_header_read_timeout() {
+        let mock = Builder::new()
+            .read(b"MC")
+            .wait(std::time::Duration::from_secs(5))
+            .build();
+        let mut handler = ProtocolHandler::new(mock);
+        let mut buf = [0u8; 4];
 
         let result = handler.read_audio_packet(&mut buf).await;
         assert!(result.is_err());

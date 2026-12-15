@@ -1,24 +1,24 @@
 use crate::MainWindow;
 use crate::audio::DefaultAudioBackend;
+use crate::identity::load_or_create_client_identity;
 use crate::protocol::ProtocolHandler;
+use sha2::{Digest, Sha256};
 use slint::Weak;
+use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::Mutex;
-
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::sync::Mutex;
 use tracing::{error, info};
 
 pub trait AsyncStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> AsyncStream for T {}
 
-use sha2::{Digest, Sha256};
-use std::fs;
-use std::path::PathBuf;
-
 #[derive(Debug)]
 struct TofuVerifier {
     pin_path: PathBuf,
+    provider: Arc<rustls::crypto::CryptoProvider>,
 }
 
 impl TofuVerifier {
@@ -27,7 +27,13 @@ impl TofuVerifier {
         path.push("project-m");
         fs::create_dir_all(&path).ok();
         path.push("pinned_cert.sha256");
-        Self { pin_path: path }
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+        Self {
+            pin_path: path,
+            provider,
+        }
     }
 }
 
@@ -53,10 +59,8 @@ impl rustls::client::danger::ServerCertVerifier for TofuVerifier {
                     "The phone's identity certificate has changed, so the connection was refused.\n\
                      Pinned:   {}\n\
                      Received: {}\n\
-                     If you reinstalled or reset Sonus, or paired a different phone, this is \
-                     expected - re-pair to trust the new certificate. If none of those happened, \
-                     do not clear the pin: an unexplained change is exactly what pinning exists \
-                     to catch.\n\
+                     If you reinstalled or reset Sonus, or paired a different phone, remove the pin \
+                     file and reconnect. If none of those happened, do not clear the pin.\n\
                      Pin file: {}",
                     pinned.trim(),
                     hash_hex,
@@ -64,45 +68,47 @@ impl rustls::client::danger::ServerCertVerifier for TofuVerifier {
                 )))
             }
         } else {
-            // No pin exists yet, accept for now (TOFU). We will save the pin after SPAKE2 succeeds.
+            // No pin exists yet (TOFU). We persist the pin once the phone approves ("OK").
             Ok(rustls::client::danger::ServerCertVerified::assertion())
         }
     }
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![
-            rustls::SignatureScheme::ED25519,
-            rustls::SignatureScheme::RSA_PKCS1_SHA256,
-            rustls::SignatureScheme::RSA_PKCS1_SHA384,
-            rustls::SignatureScheme::RSA_PKCS1_SHA512,
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
-            rustls::SignatureScheme::RSA_PSS_SHA256,
-            rustls::SignatureScheme::RSA_PSS_SHA384,
-            rustls::SignatureScheme::RSA_PSS_SHA512,
-        ]
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
-/// Orchestrates the application state, managing the TCP listener and UI synchronization.
+/// Orchestrates the application state, managing the client connection and UI synchronization.
 #[allow(clippy::type_complexity)]
 pub struct AppState {
     ui: Weak<MainWindow>,
@@ -126,12 +132,12 @@ impl AppState {
     }
 
     /// Starts connection logic.
-    pub fn connect(&self, port: u16, is_usb: bool, server_ip: String, auth_pin: String) {
+    pub fn connect(&self, port: u16, is_usb: bool, server_ip: String) {
         let connection_task = self.connection_task.clone();
 
         let ui_weak_task = self.ui.clone();
         tokio::spawn(async move {
-            // Cancel existing listener/connection if any
+            // Cancel existing connection if any
             {
                 let mut task_opt = connection_task.lock().await;
                 if let Some((handle, tx)) = task_opt.take() {
@@ -152,7 +158,6 @@ impl AppState {
                             port,
                             is_usb,
                             server_ip_clone.clone(),
-                            auth_pin.clone(),
                             ui_weak_run.clone(),
                             &mut rx,
                         )
@@ -174,18 +179,24 @@ impl AppState {
                                 break;
                             }
                             Err(e) => {
+                                let err_str = e.to_string();
+                                let no_retry = err_str.contains("declined on phone")
+                                    || err_str.contains("Approval timed out")
+                                    || err_str.contains("identity certificate has changed");
                                 error!(
                                     "Connection error: {}. Retry {}/{}",
-                                    e,
+                                    err_str,
                                     retry_count + 1,
                                     MAX_RETRIES
                                 );
 
-                                if rx.try_recv().is_ok() || retry_count >= MAX_RETRIES {
+                                if no_retry || rx.try_recv().is_ok() || retry_count >= MAX_RETRIES {
                                     let _ = slint::invoke_from_event_loop(move || {
                                         if let Some(ui) = ui_weak_run.upgrade() {
                                             ui.set_is_connected(false);
-                                            ui.set_status_text(format!("Error: {}", e).into());
+                                            ui.set_status_text(
+                                                format!("Error: {}", err_str).into(),
+                                            );
                                         }
                                     });
                                     break;
@@ -212,13 +223,13 @@ impl AppState {
         });
     }
 
-    /// Stops listening and disconnects the active stream.
+    /// Stops and disconnects the active stream.
     pub fn disconnect(&self) {
         let connection_task = self.connection_task.clone();
         tokio::spawn(async move {
             let mut task_opt = connection_task.lock().await;
             if let Some((handle, tx)) = task_opt.take() {
-                info!("Disconnecting listener...");
+                info!("Disconnecting client...");
                 let _ = tx.send(());
                 let _ = handle.await;
             }
@@ -229,12 +240,11 @@ impl AppState {
         port: u16,
         is_usb: bool,
         server_ip: String,
-        auth_pin: String,
         ui_weak: Weak<MainWindow>,
         stop_rx: &mut tokio::sync::oneshot::Receiver<()>,
     ) -> anyhow::Result<()> {
         let status_msg = if is_usb {
-            "Waiting for connection...".to_string()
+            "Connecting via USB...".to_string()
         } else {
             format!("Connecting to {}...", server_ip)
         };
@@ -248,7 +258,7 @@ impl AppState {
             }
         });
 
-        // Set up ADB reverse forwarding if USB mode is active
+        // Set up ADB port forwarding if USB mode is active
         let _adb_cleanup = if is_usb {
             let adb_path = if cfg!(target_os = "windows") {
                 "adb".to_string()
@@ -320,10 +330,11 @@ impl AppState {
         let peer_addr = tcp_stream.peer_addr()?;
         tcp_stream.set_nodelay(true)?;
 
+        let identity = load_or_create_client_identity()?;
         let config = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(std::sync::Arc::new(TofuVerifier::new()))
-            .with_no_client_auth();
+            .with_client_auth_cert(vec![identity.cert_der], identity.key_der)?;
         let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
         let ip_str = if is_usb {
             "127.0.0.1"
@@ -334,7 +345,7 @@ impl AppState {
             .unwrap_or_else(|_| rustls::pki_types::ServerName::try_from("localhost").unwrap())
             .to_owned();
 
-        info!("Initiating TLS handshake...");
+        info!("Initiating mTLS handshake...");
         let tls_stream = tokio::select! {
             res = connector.connect(domain, tcp_stream) => res?,
             _ = &mut stop_fut => {
@@ -343,11 +354,8 @@ impl AppState {
             }
         };
 
-        // Capture the peer certificate fingerprint now, while the TLS stream is still
-        // concrete - it is boxed below. Deliberately NOT pinned here: pinning an
-        // unauthenticated peer would mean whatever answers on this address during a
-        // first pairing gets trusted permanently. The pin is written after SRP proves
-        // the peer knows the pairing PIN.
+        // Capture the peer certificate fingerprint while the TLS stream is still concrete.
+        // Persist it only after Sonus replies "OK" (approved).
         let peer_cert_sha256 = tls_stream
             .get_ref()
             .1
@@ -361,94 +369,52 @@ impl AppState {
 
         let mut stream: Box<dyn AsyncStream> = Box::new(tls_stream);
 
-        info!("Sending authentication PIN via SRP...");
-        use sha2::Sha256;
-        use srp::{ClientG2048, EphemeralSecret, Generate};
-        let srp_client = ClientG2048::<Sha256>::new();
-        let a_sec = EphemeralSecret::generate();
-        let a_pub = srp_client.compute_public_ephemeral(&a_sec);
-        let a_bytes = &a_pub;
-
-        info!("SRP: A computed (len={})", a_bytes.len());
-
-        let mut auth_pkt = vec![b'S', b'R', b'P', b'1'];
-        // Ensure A is 256 bytes, pad if needed
-        let mut a_pad = vec![0u8; 256];
-        let offset = 256usize.saturating_sub(a_bytes.len());
-        let len = std::cmp::min(256, a_bytes.len());
-        a_pad[offset..offset + len].copy_from_slice(&a_bytes[a_bytes.len() - len..]);
-
-        auth_pkt.extend_from_slice(&a_pad);
-        stream.write_all(&auth_pkt).await?;
-        stream.flush().await?;
-        info!("SRP: Sent SRP1 (A)");
-
-        // Read SRP2
-        let mut srp2_hdr = [0u8; 4];
-        stream.read_exact(&mut srp2_hdr).await?;
-        if &srp2_hdr != b"SRP2" {
-            error!("SRP: Invalid SRP2 header: {:?}", srp2_hdr);
-            return Err(anyhow::anyhow!("Invalid SRP2 header"));
-        }
-        let mut salt = [0u8; 16];
-        stream.read_exact(&mut salt).await?;
-        let mut b_bytes = [0u8; 256];
-        stream.read_exact(&mut b_bytes).await?;
-        info!("SRP: Received SRP2 (salt + B)");
-
-        // Process reply
-        let verifier = srp_client
-            .process_reply(&a_sec, b"client", auth_pin.as_bytes(), &salt, &b_bytes)
-            .map_err(|e| {
-                error!("SRP: process_reply failed: {:?}", e);
-                anyhow::anyhow!("SRP invalid server B")
-            })?;
-
-        let s_bytes = verifier.key();
-        let mut s_pad = vec![0u8; 256];
-        let offset = 256usize.saturating_sub(s_bytes.len());
-        let len = std::cmp::min(256, s_bytes.len());
-        s_pad[offset..offset + len].copy_from_slice(&s_bytes[s_bytes.len() - len..]);
-
-        let mut hasher = Sha256::new();
-        hasher.update(b"M1");
-        hasher.update(&s_pad);
-        let custom_m1 = hasher.finalize();
-
-        // Send SRP3
-        let mut srp3_pkt = vec![b'S', b'R', b'P', b'3'];
-        srp3_pkt.extend_from_slice(&custom_m1);
-        stream.write_all(&srp3_pkt).await?;
-        stream.flush().await?;
-        info!("SRP: Sent SRP3 (Custom M1)");
-
-        // Read SRP4
-        let mut srp4_hdr = [0u8; 4];
-        stream.read_exact(&mut srp4_hdr).await?;
-        if &srp4_hdr != b"SRP4" {
-            error!("SRP: Invalid SRP4 header: {:?}", srp4_hdr);
-            return Err(anyhow::anyhow!("Invalid SRP4 header"));
-        }
-        let mut m2 = [0u8; 32];
-        stream.read_exact(&mut m2).await?;
-        info!("SRP: Received SRP4 (Custom M2)");
-
-        let mut hasher2 = Sha256::new();
-        hasher2.update(b"M2");
-        hasher2.update(&s_pad);
-        let expected_m2 = hasher2.finalize();
-
-        use subtle::ConstantTimeEq;
-        if expected_m2.ct_eq(&m2).unwrap_u8() != 1 {
-            return Err(anyhow::anyhow!("SRP server verification failed"));
+        if !is_usb {
+            let _ = slint::invoke_from_event_loop({
+                let ui_weak = ui_weak.clone();
+                move || {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_status_text("Waiting for approval on phone...".into());
+                    }
+                }
+            });
         }
 
-        info!("SRP: Handshake successful!");
+        // Wait for Sonus's 2-byte trust decision ("OK" = approved, "NO" = declined).
+        // USB connections and previously trusted Wi-Fi PCs reply "OK" immediately.
+        let mut decision = [0u8; 2];
+        let decision_res = tokio::select! {
+            res = tokio::time::timeout(Duration::from_secs(35), stream.read_exact(&mut decision)) => res,
+            _ = &mut stop_fut => {
+                info!("Connection cancelled while waiting for approval.");
+                return Ok(());
+            }
+        };
+        match decision_res {
+            Ok(Ok(_)) if &decision == b"OK" => {
+                info!("Peer approved connection.");
+            }
+            Ok(Ok(_)) if &decision == b"NO" => {
+                return Err(anyhow::anyhow!("Connection declined on phone"));
+            }
+            Ok(Ok(_)) => {
+                return Err(anyhow::anyhow!(
+                    "Unexpected approval response from phone: {:?}",
+                    decision
+                ));
+            }
+            Ok(Err(e)) => {
+                return Err(anyhow::anyhow!(
+                    "Connection closed before approval reply: {}",
+                    e
+                ));
+            }
+            Err(_) => {
+                return Err(anyhow::anyhow!("Approval timed out on phone"));
+            }
+        }
 
-        // SRP mutual authentication passed, so this certificate genuinely belongs to the
-        // paired phone. Persist the pin - unconditionally, so that re-pairing after a
-        // Sonus reinstall (which regenerates the certificate) updates it instead of
-        // leaving a stale value that fails every later connection.
+        // Persist the phone's TOFU server certificate pin after approval.
         if let Some(hash_hex) = peer_cert_sha256 {
             let mut path = dirs::config_dir().unwrap_or_else(|| std::env::current_dir().unwrap());
             path.push("project-m");
@@ -507,7 +473,7 @@ impl AppState {
                             // Calculate peak amplitude for the UI progress indicator
                             let peak_vol = calculate_peak_amplitude(&float_buf);
 
-                            // Pipe raw samples into PipeWire
+                            // Push raw samples into the platform virtual microphone sink
                             sink.push_samples(&float_buf);
 
                             // Push peak volume level to Slint UI
@@ -544,8 +510,8 @@ impl AppState {
 /// Converts little-endian 16-bit PCM bytes into normalized f32 audio samples.
 fn convert_s16_to_f32(s16_bytes: &[u8], dst: &mut Vec<f32>) {
     dst.clear();
-    for chunk in s16_bytes.chunks_exact(2) {
-        let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+    for &chunk in s16_bytes.as_chunks::<2>().0 {
+        let sample = i16::from_le_bytes(chunk);
         dst.push(sample as f32 / 32768.0);
     }
 }
@@ -557,4 +523,53 @@ fn calculate_peak_amplitude(samples: &[f32]) -> f32 {
         max = max.max(s.abs());
     }
     max
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::client::danger::ServerCertVerifier;
+
+    #[test]
+    fn tofu_verifier_enforces_pin_and_exposes_provider_schemes() {
+        let tmp = std::env::temp_dir().join(format!("lampyris_tofu_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let pin_path = tmp.join("pinned_cert.sha256");
+
+        let cert_a = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_b = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+
+        let mut hasher = Sha256::new();
+        hasher.update(cert_a.cert.der().as_ref());
+        fs::write(&pin_path, hex::encode(hasher.finalize())).unwrap();
+
+        let verifier = TofuVerifier {
+            pin_path,
+            provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        };
+
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let now = rustls::pki_types::UnixTime::now();
+
+        assert!(
+            verifier
+                .verify_server_cert(cert_a.cert.der(), &[], &server_name, &[], now)
+                .is_ok(),
+            "pinned certificate should be accepted"
+        );
+        assert!(
+            verifier
+                .verify_server_cert(cert_b.cert.der(), &[], &server_name, &[], now)
+                .is_err(),
+            "mismatched certificate must be rejected"
+        );
+        assert!(
+            verifier
+                .supported_verify_schemes()
+                .contains(&rustls::SignatureScheme::ECDSA_NISTP256_SHA256)
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
