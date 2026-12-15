@@ -20,9 +20,9 @@ tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-pipewire = { version = "0.10.0", package = "pipewire" }
-pw_sys = { version = "0.10.0", package = "pipewire-sys" }
-spa_sys = { version = "0.10.0", package = "libspa-sys" }
+pipewire = { version = "0.10.1", package = "pipewire" }
+pw_sys = { version = "0.10.1", package = "pipewire-sys" }
+spa_sys = { version = "0.10.1", package = "libspa-sys" }
 
 [build-dependencies]
 slint-build = "1.16.1"

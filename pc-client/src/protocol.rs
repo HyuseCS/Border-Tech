@@ -173,7 +173,7 @@ where
                     return Err(anyhow::anyhow!("Degraded payload length is not even"));
                 }
                 let mut upsampled = Vec::with_capacity(payload.len() * 2);
-                for chunk in payload.chunks_exact(2) {
+                for chunk in payload.as_chunks::<2>().0 {
                     // Duplicate 16-bit sample (2 bytes)
                     upsampled.extend_from_slice(chunk);
                     upsampled.extend_from_slice(chunk);
@@ -321,7 +321,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_mid_header_read_timeout() {
         let mock = Builder::new()
-            .read(&[b'M', b'C'])
+            .read(b"MC")
             .wait(std::time::Duration::from_secs(5))
             .build();
         let mut handler = ProtocolHandler::new(mock);

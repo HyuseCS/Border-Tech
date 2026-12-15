@@ -18,6 +18,7 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> AsyncStream
 #[derive(Debug)]
 struct TofuVerifier {
     pin_path: PathBuf,
+    provider: Arc<rustls::crypto::CryptoProvider>,
 }
 
 impl TofuVerifier {
@@ -26,7 +27,13 @@ impl TofuVerifier {
         path.push("project-m");
         fs::create_dir_all(&path).ok();
         path.push("pinned_cert.sha256");
-        Self { pin_path: path }
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+        Self {
+            pin_path: path,
+            provider,
+        }
     }
 }
 
@@ -68,34 +75,36 @@ impl rustls::client::danger::ServerCertVerifier for TofuVerifier {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![
-            rustls::SignatureScheme::ED25519,
-            rustls::SignatureScheme::RSA_PKCS1_SHA256,
-            rustls::SignatureScheme::RSA_PKCS1_SHA384,
-            rustls::SignatureScheme::RSA_PKCS1_SHA512,
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
-            rustls::SignatureScheme::RSA_PSS_SHA256,
-            rustls::SignatureScheme::RSA_PSS_SHA384,
-            rustls::SignatureScheme::RSA_PSS_SHA512,
-        ]
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -492,8 +501,8 @@ impl AppState {
 /// Converts little-endian 16-bit PCM bytes into normalized f32 audio samples.
 fn convert_s16_to_f32(s16_bytes: &[u8], dst: &mut Vec<f32>) {
     dst.clear();
-    for chunk in s16_bytes.chunks_exact(2) {
-        let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+    for &chunk in s16_bytes.as_chunks::<2>().0 {
+        let sample = i16::from_le_bytes(chunk);
         dst.push(sample as f32 / 32768.0);
     }
 }
@@ -505,4 +514,53 @@ fn calculate_peak_amplitude(samples: &[f32]) -> f32 {
         max = max.max(s.abs());
     }
     max
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::client::danger::ServerCertVerifier;
+
+    #[test]
+    fn tofu_verifier_enforces_pin_and_exposes_provider_schemes() {
+        let tmp = std::env::temp_dir().join(format!("lampyris_tofu_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let pin_path = tmp.join("pinned_cert.sha256");
+
+        let cert_a = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_b = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+
+        let mut hasher = Sha256::new();
+        hasher.update(cert_a.cert.der().as_ref());
+        fs::write(&pin_path, hex::encode(hasher.finalize())).unwrap();
+
+        let verifier = TofuVerifier {
+            pin_path,
+            provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        };
+
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let now = rustls::pki_types::UnixTime::now();
+
+        assert!(
+            verifier
+                .verify_server_cert(cert_a.cert.der(), &[], &server_name, &[], now)
+                .is_ok(),
+            "pinned certificate should be accepted"
+        );
+        assert!(
+            verifier
+                .verify_server_cert(cert_b.cert.der(), &[], &server_name, &[], now)
+                .is_err(),
+            "mismatched certificate must be rejected"
+        );
+        assert!(
+            verifier
+                .supported_verify_schemes()
+                .contains(&rustls::SignatureScheme::ECDSA_NISTP256_SHA256)
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
