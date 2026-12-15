@@ -59,3 +59,6 @@ build.log
 windows-driver/tools/*.exe
 windows-driver/tools/*.obj
 windows-driver/mic_endpoint_backup_*.reg
+
+# Windows installer build output
+windows-installer/dist/

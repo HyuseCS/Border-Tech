@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app_state;
 mod audio;
 mod identity;
@@ -33,12 +35,13 @@ async fn main() -> anyhow::Result<()> {
         Level::INFO
     };
 
-    let mut log_dir = dirs::data_local_dir().unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+    let mut log_dir = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir);
     log_dir.push("lampyris");
     std::fs::create_dir_all(&log_dir).ok();
     log_dir.push("lampyris.log");
     let log_file = std::fs::File::create(&log_dir).unwrap_or_else(|_| {
-        std::fs::File::create("/tmp/lampyris.log").expect("failed to create log file")
+        let fallback = std::env::temp_dir().join("lampyris.log");
+        std::fs::File::create(&fallback).expect("failed to create log file")
     });
 
     let subscriber = tracing_subscriber::fmt()

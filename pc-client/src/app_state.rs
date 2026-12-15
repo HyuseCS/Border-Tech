@@ -279,19 +279,21 @@ impl AppState {
             );
 
             // Proactively remove any existing dangling bindings to avoid "Address already in use" errors
-            let _ = tokio::process::Command::new(&adb_path)
-                .args(["forward", "--remove", &format!("tcp:{}", port)])
-                .output()
-                .await;
+            let mut remove_cmd = tokio::process::Command::new(&adb_path);
+            remove_cmd.args(["forward", "--remove", &format!("tcp:{}", port)]);
+            #[cfg(windows)]
+            remove_cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            let _ = remove_cmd.output().await;
 
-            let out = tokio::process::Command::new(&adb_path)
-                .args([
-                    "forward",
-                    &format!("tcp:{}", port),
-                    &format!("tcp:{}", port),
-                ])
-                .output()
-                .await?;
+            let mut forward_cmd = tokio::process::Command::new(&adb_path);
+            forward_cmd.args([
+                "forward",
+                &format!("tcp:{}", port),
+                &format!("tcp:{}", port),
+            ]);
+            #[cfg(windows)]
+            forward_cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            let out = forward_cmd.output().await?;
 
             if !out.status.success() {
                 return Err(anyhow::anyhow!(
@@ -302,9 +304,14 @@ impl AppState {
 
             Some(scopeguard::guard((port, adb_path), |(p, adb_cmd)| {
                 info!("Removing ADB port forwarding...");
-                let _ = std::process::Command::new(&adb_cmd)
-                    .args(["forward", "--remove", &format!("tcp:{}", p)])
-                    .output();
+                let mut cleanup_cmd = std::process::Command::new(&adb_cmd);
+                cleanup_cmd.args(["forward", "--remove", &format!("tcp:{}", p)]);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cleanup_cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                }
+                let _ = cleanup_cmd.output();
             }))
         } else {
             None
