@@ -394,11 +394,20 @@ impl AppState {
             Ok(Ok(_)) if &decision == b"OK" => {
                 info!("Peer approved connection.");
             }
-            Ok(Ok(_)) => {
+            Ok(Ok(_)) if &decision == b"NO" => {
                 return Err(anyhow::anyhow!("Connection declined on phone"));
             }
+            Ok(Ok(_)) => {
+                return Err(anyhow::anyhow!(
+                    "Unexpected approval response from phone: {:?}",
+                    decision
+                ));
+            }
             Ok(Err(e)) => {
-                return Err(anyhow::anyhow!("Connection declined on phone ({})", e));
+                return Err(anyhow::anyhow!(
+                    "Connection closed before approval reply: {}",
+                    e
+                ));
             }
             Err(_) => {
                 return Err(anyhow::anyhow!("Approval timed out on phone"));

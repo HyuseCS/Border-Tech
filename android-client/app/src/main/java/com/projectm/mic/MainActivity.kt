@@ -101,8 +101,11 @@ fun MainScreen(activity: ComponentActivity) {
 
     val launcher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { perms ->
-        hasMicPermission = perms[Manifest.permission.RECORD_AUDIO] == true
+    ) { _ ->
+        hasMicPermission = ContextCompat.checkSelfPermission(
+            activity,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
     }
 
     LaunchedEffect(Unit) {

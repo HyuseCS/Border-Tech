@@ -138,6 +138,7 @@ class AudioCaptureService : Service() {
     private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private var captureJob: Job? = null
     @Volatile private var serverSocket: ServerSocket? = null
+    private val activeClientSocket = AtomicReference<Socket?>(null)
     private val audioRecord = AtomicReference<AudioRecord?>(null)
     @Volatile private var lastSuccessfulWriteMs: Long = System.currentTimeMillis()
     @Volatile private var lastClientFailed: Boolean = false
@@ -302,6 +303,7 @@ class AudioCaptureService : Service() {
 
     private suspend fun handleClient(socket: Socket, isUsb: Boolean) {
         var watchdogJob: Job? = null
+        activeClientSocket.set(socket)
         try {
             socket.soTimeout = HANDSHAKE_TIMEOUT_MS
             if (socket is SSLSocket) {
@@ -480,6 +482,7 @@ class AudioCaptureService : Service() {
         } finally {
             Log.d(TAG, "Cleaning up client connection")
             watchdogJob?.cancel()
+            activeClientSocket.compareAndSet(socket, null)
             try { socket.close() } catch (_: Exception) {}
             audioRecord.getAndSet(null)?.let {
                 try { it.stop() } catch (_: Exception) {}
@@ -614,6 +617,10 @@ class AudioCaptureService : Service() {
             try { it.stop() } catch (_: Exception) {}
             try { it.release() } catch (_: Exception) {}
         }
+
+        try {
+            activeClientSocket.getAndSet(null)?.close()
+        } catch (_: Exception) {}
 
         try {
             serverSocket?.close()
